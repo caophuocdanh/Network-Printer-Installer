@@ -1,0 +1,5 @@
+/target/
+/driver/
+*.config.json
+*.json.tmp
+*.pdb
