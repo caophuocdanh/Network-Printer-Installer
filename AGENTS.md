@@ -29,5 +29,6 @@ Deliver correct, maintainable work with clear reasoning, restrained scope, and l
 ## Definition of done
 - Requested behavior is implemented within scope.
 - Relevant tests, builds, lint, or manual checks are run where available.
+- After any code fix or feature change, terminate any running `printer-installer.exe` process (`Stop-Process -Name printer-installer -Force -ErrorAction SilentlyContinue`) and build the release binary (`cargo build --release`, initializing `vcvars64.bat` if MSVC tools are not in `PATH`) so `target/release/printer-installer.exe` is up to date.
 - Known limitations and unverified items are stated plainly.
 - Final response summarizes what changed, verification performed, and any remaining action in a compact format.

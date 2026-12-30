@@ -3,15 +3,19 @@
 mod core;
 
 use crate::core::{
-    export_printer_package, get_config_path, get_inf_driver_options, install_single_printer,
-    is_administrator, is_valid_ipv4, load_config_from, relaunch_as_admin, save_config_to,
+    build_standalone_exe, export_printer_package, extract_embedded_bundle, get_config_path,
+    get_inf_driver_options, has_embedded_bundle, install_single_printer, is_administrator,
+    is_valid_ipv4, load_config_from, relaunch_as_admin, save_config_to, suggest_exe_filename,
     AppConfig, DriverOption, PrinterItem,
 };
 use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -19,6 +23,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     InvalidateRect, ReleaseDC, SetBkColor, SetBkMode, COLOR_BTNFACE, COLOR_WINDOW,
     DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT, LOGPIXELSY, OPAQUE,
 };
+use windows_sys::Win32::System::Console::{AllocConsole, AttachConsole, ATTACH_PARENT_PROCESS};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     InitCommonControlsEx, EM_REPLACESEL, EM_SETSEL, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
@@ -34,10 +39,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
     GWLP_USERDATA, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, LBS_EXTENDEDSEL,
     LBS_NOINTEGRALHEIGHT, LB_ADDSTRING, LB_GETCOUNT, LB_GETSELITEMS, LB_RESETCONTENT,
-    LR_DEFAULTCOLOR, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MSG, SW_SHOW,
-    WM_APP, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WM_SETICON,
-    WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_HSCROLL,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    LR_DEFAULTCOLOR, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MINMAXINFO, MSG,
+    SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_GETMINMAXINFO, WM_SETFONT, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_CLIENTEDGE, WS_HSCROLL, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const ID_GRP_CONFIG: i32 = 101;
@@ -56,12 +61,14 @@ const ID_BTN_CLEAR: i32 = 204;
 const ID_BTN_INSTALL_SEL: i32 = 205;
 const ID_BTN_INSTALL_ALL: i32 = 206;
 const ID_BTN_EXPORT: i32 = 207;
+const ID_BTN_EXPORT_EXE: i32 = 208;
 
 const ID_GRP_LOG: i32 = 301;
 const ID_TXT_LOG: i32 = 302;
 
 const WM_APP_LOG: u32 = WM_APP + 1;
 const WM_APP_DONE: u32 = WM_APP + 2;
+const WM_APP_EXPORT_DONE: u32 = WM_APP + 3;
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -121,6 +128,7 @@ struct AppState {
     btn_install_sel: HWND,
     btn_install_all: HWND,
     btn_export: HWND,
+    btn_export_exe: HWND,
 
     grp_log: HWND,
     txt_log: HWND,
@@ -333,11 +341,11 @@ impl AppState {
                 LB_GETSELITEMS,
                 count as WPARAM,
                 indices.as_mut_ptr() as LPARAM,
-            ) as usize;
-            if sel_count == 0 {
+            );
+            if sel_count <= 0 {
                 return;
             }
-            indices.truncate(sel_count);
+            indices.truncate(sel_count as usize);
             indices.sort_unstable_by(|a, b| b.cmp(a));
             for idx in indices {
                 let rem = self.queue.remove(idx as usize);
@@ -371,6 +379,17 @@ impl AppState {
             EnableWindow(self.btn_install_sel, flag);
             EnableWindow(self.btn_install_all, flag);
             EnableWindow(self.btn_export, flag);
+            EnableWindow(self.btn_export_exe, flag);
+        }
+    }
+
+    fn post_log(hwnd_raw: isize, msg: String) {
+        let boxed = Box::into_raw(Box::new(msg));
+        let ok = unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_LOG, 0, boxed as LPARAM) };
+        if ok == 0 {
+            unsafe {
+                let _ = Box::from_raw(boxed);
+            }
         }
     }
 
@@ -396,21 +415,12 @@ impl AppState {
             let mut fail = 0usize;
             for item in items {
                 let mut emit = |m: &str| {
-                    let boxed = Box::into_raw(Box::new(m.to_string()));
-                    unsafe {
-                        PostMessageW(hwnd_raw as HWND, WM_APP_LOG, 0, boxed as LPARAM);
-                    }
+                    Self::post_log(hwnd_raw, m.to_string());
                 };
                 match install_single_printer(&item, &mut emit, false) {
                     Ok(()) => ok += 1,
                     Err(e) => {
-                        let boxed = Box::into_raw(Box::new(format!(
-                            "ERROR ({}): {e}",
-                            item.display_name
-                        )));
-                        unsafe {
-                            PostMessageW(hwnd_raw as HWND, WM_APP_LOG, 0, boxed as LPARAM);
-                        }
+                        Self::post_log(hwnd_raw, format!("ERROR ({}): {e}", item.display_name));
                         fail += 1;
                     }
                 }
@@ -439,14 +449,34 @@ impl AppState {
                 LB_GETSELITEMS,
                 count as WPARAM,
                 indices.as_mut_ptr() as LPARAM,
-            ) as usize;
-            indices.truncate(sel_count);
+            );
+            if sel_count <= 0 {
+                show_msg(
+                    self.hwnd,
+                    "No printers selected to install.",
+                    "Printer Installer",
+                    MB_OK | MB_ICONINFORMATION,
+                );
+                return;
+            }
+            indices.truncate(sel_count as usize);
             let selected: Vec<PrinterItem> = indices
                 .into_iter()
                 .filter_map(|i| self.queue.get(i as usize).cloned())
                 .collect();
             self.start_install(selected);
         }
+    }
+
+    fn pick_folder_modal(&self, title: &str) -> Option<PathBuf> {
+        unsafe {
+            EnableWindow(self.hwnd, 0);
+        }
+        let res = rfd::FileDialog::new().set_title(title).pick_folder();
+        unsafe {
+            EnableWindow(self.hwnd, 1);
+        }
+        res
     }
 
     fn on_export(&self) {
@@ -459,9 +489,8 @@ impl AppState {
             );
             return;
         }
-        if let Some(out_dir) = rfd::FileDialog::new()
-            .set_title("Select destination folder for portable installer package")
-            .pick_folder()
+        if let Some(out_dir) =
+            self.pick_folder_modal("Select destination folder for portable installer package")
         {
             match export_printer_package(&self.queue, &out_dir) {
                 Ok(res) => {
@@ -492,6 +521,68 @@ impl AppState {
                 }
             }
         }
+    }
+
+    fn on_export_exe(&mut self) {
+        if self.queue.is_empty() {
+            show_msg(
+                self.hwnd,
+                "Add at least one printer before building a standalone .exe.",
+                "Export EXE",
+                MB_OK | MB_ICONWARNING,
+            );
+            return;
+        }
+        if self.is_installing {
+            return;
+        }
+
+        let default_name = suggest_exe_filename(&self.queue);
+        unsafe {
+            EnableWindow(self.hwnd, 0);
+        }
+        let picked = rfd::FileDialog::new()
+            .set_title("Save standalone auto-installer executable")
+            .add_filter("Windows Executable", &["exe"])
+            .set_file_name(&default_name)
+            .save_file();
+        unsafe {
+            EnableWindow(self.hwnd, 1);
+        }
+
+        let Some(mut out_exe) = picked else {
+            return;
+        };
+        if out_exe
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|ext| !ext.eq_ignore_ascii_case("exe"))
+        {
+            out_exe.set_extension("exe");
+        }
+
+        self.is_installing = true;
+        self.set_buttons_enabled(false);
+        self.append_log(&format!(
+            "Building standalone executable '{}' (compressing drivers)...",
+            out_exe.display()
+        ));
+
+        let printers = self.queue.clone();
+        let hwnd_raw = self.hwnd as isize;
+        thread::spawn(move || {
+            let result = build_standalone_exe(&printers, &out_exe).map(|count| {
+                let size_bytes = fs::metadata(&out_exe).map(|m| m.len()).unwrap_or(0);
+                (count, out_exe.display().to_string(), size_bytes)
+            });
+            let boxed = Box::into_raw(Box::new(result));
+            let ok = unsafe { PostMessageW(hwnd_raw as HWND, WM_APP_EXPORT_DONE, 0, boxed as LPARAM) };
+            if ok == 0 {
+                unsafe {
+                    let _ = Box::from_raw(boxed);
+                }
+            }
+        });
     }
 
     fn layout(&self, width: i32, height: i32) {
@@ -560,20 +651,36 @@ impl AppState {
 
             let btn_y = lst_y + lst_h + self.s(8);
             let btn_h = self.s(28);
-            let w_rem = self.s(118);
-            let w_clr = self.s(82);
+            let w_rem = self.s(106);
+            let w_clr = self.s(74);
             MoveWindow(self.btn_remove, m + pad, btn_y, w_rem, btn_h, 1);
             MoveWindow(self.btn_clear, m + pad + w_rem + self.s(6), btn_y, w_clr, btn_h, 1);
 
-            let w_exp = self.s(138);
-            let w_all = self.s(96);
-            let w_sel = self.s(112);
+            let w_exe = self.s(104);
+            let w_exp = self.s(124);
+            let w_all = self.s(84);
+            let w_sel = self.s(102);
             let right_edge = m + w - pad;
-            MoveWindow(self.btn_export, right_edge - w_exp, btn_y, w_exp, btn_h, 1);
-            MoveWindow(self.btn_install_all, right_edge - w_exp - self.s(6) - w_all, btn_y, w_all, btn_h, 1);
+            MoveWindow(self.btn_export_exe, right_edge - w_exe, btn_y, w_exe, btn_h, 1);
+            MoveWindow(
+                self.btn_export,
+                right_edge - w_exe - self.s(6) - w_exp,
+                btn_y,
+                w_exp,
+                btn_h,
+                1,
+            );
+            MoveWindow(
+                self.btn_install_all,
+                right_edge - w_exe - self.s(6) - w_exp - self.s(6) - w_all,
+                btn_y,
+                w_all,
+                btn_h,
+                1,
+            );
             MoveWindow(
                 self.btn_install_sel,
-                right_edge - w_exp - self.s(6) - w_all - self.s(6) - w_sel,
+                right_edge - w_exe - self.s(6) - w_exp - self.s(6) - w_all - self.s(6) - w_sel,
                 btn_y,
                 w_sel,
                 btn_h,
@@ -680,6 +787,7 @@ unsafe extern "system" fn wnd_proc(
         let btn_install_sel = create_ctrl(h_inst, hwnd, "BUTTON", "Install Selected", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_INSTALL_SEL, font_ui);
         let btn_install_all = create_ctrl(h_inst, hwnd, "BUTTON", "Install All", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_INSTALL_ALL, font_ui);
         let btn_export = create_ctrl(h_inst, hwnd, "BUTTON", "Export (.cmd / .ps1)", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_EXPORT, font_ui);
+        let btn_export_exe = create_ctrl(h_inst, hwnd, "BUTTON", "Export (.exe)", WS_TABSTOP | BS_PUSHBUTTON as u32, 0, ID_BTN_EXPORT_EXE, font_ui);
         let grp_queue = create_ctrl(h_inst, hwnd, "BUTTON", "2. Printer Queue (Ctrl/Shift + Click for multi-select)", BS_GROUPBOX as u32, 0, ID_GRP_QUEUE, font_ui);
 
         let txt_log = create_ctrl(
@@ -715,6 +823,7 @@ unsafe extern "system" fn wnd_proc(
             btn_install_sel,
             btn_install_all,
             btn_export,
+            btn_export_exe,
             grp_log,
             txt_log,
             loaded_drivers: Vec::new(),
@@ -741,6 +850,12 @@ unsafe extern "system" fn wnd_proc(
     let state = &mut *ptr;
 
     match msg {
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam as *mut MINMAXINFO);
+            mmi.ptMinTrackSize.x = state.s(680);
+            mmi.ptMinTrackSize.y = state.s(500);
+            0
+        }
         WM_SIZE => {
             let w = (lparam & 0xFFFF) as i32;
             let h = ((lparam >> 16) & 0xFFFF) as i32;
@@ -768,9 +883,8 @@ unsafe extern "system" fn wnd_proc(
                 (ID_TXT_IP, EN_CHANGE) | (ID_TXT_NAME, EN_CHANGE) => state.save_realtime(),
                 (ID_CMB_DRIVER, CBN_SELCHANGE) => state.save_realtime(),
                 (ID_BTN_BROWSE, _) => {
-                    if let Some(folder) = rfd::FileDialog::new()
-                        .set_title("Select folder containing printer driver (.inf)")
-                        .pick_folder()
+                    if let Some(folder) =
+                        state.pick_folder_modal("Select folder containing printer driver (.inf)")
                     {
                         state.load_drivers_from(folder, None);
                     }
@@ -784,6 +898,7 @@ unsafe extern "system" fn wnd_proc(
                     state.start_install(all);
                 }
                 (ID_BTN_EXPORT, _) => state.on_export(),
+                (ID_BTN_EXPORT_EXE, _) => state.on_export_exe(),
                 _ => {}
             }
             0
@@ -808,6 +923,50 @@ unsafe extern "system" fn wnd_proc(
             );
             0
         }
+        WM_APP_EXPORT_DONE => {
+            let boxed = Box::from_raw(lparam as *mut Result<(usize, String, u64), String>);
+            state.is_installing = false;
+            state.set_buttons_enabled(true);
+            match *boxed {
+                Ok((count, path, size_bytes)) => {
+                    let size_mb = size_bytes as f64 / (1024.0 * 1024.0);
+                    state.append_log(&format!(
+                        "Built standalone executable '{path}' ({size_mb:.2} MB) with {count} printer(s)."
+                    ));
+                    show_msg(
+                        hwnd,
+                        &format!(
+                            "Standalone executable created!\n\nFile: {path}\nSize: {size_mb:.2} MB\nPrinters bundled: {count}\n\nCopy and run this .exe on target machines."
+                        ),
+                        "Export EXE Successful",
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+                Err(e) => {
+                    state.append_log(&format!("ERROR building standalone .exe: {e}"));
+                    show_msg(
+                        hwnd,
+                        &format!("Failed to build standalone .exe: {e}"),
+                        "Export EXE Error",
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            if state.is_installing {
+                show_msg(
+                    hwnd,
+                    "An operation is currently in progress. Please wait until it finishes.",
+                    "Printer Installer",
+                    MB_OK | MB_ICONWARNING,
+                );
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_DESTROY => {
             state.save_realtime();
             if !state.font_ui.is_null() {
@@ -825,8 +984,71 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+fn run_embedded_installer(dry_run: bool, silent: bool) -> i32 {
+    if !silent {
+        unsafe {
+            if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+                AllocConsole();
+            }
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let extract_dir = std::env::temp_dir().join(format!(
+        "pi_bundle_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+
+    let exit_code = match extract_embedded_bundle(&extract_dir) {
+        Ok(Some(items)) => {
+            println!("Printer Installer - Standalone Bundle ({} printer(s))", items.len());
+            let mut ok = 0usize;
+            let mut fail = 0usize;
+            for item in &items {
+                let mut log = |m: &str| println!("{m}");
+                match install_single_printer(item, &mut log, dry_run) {
+                    Ok(()) => ok += 1,
+                    Err(e) => {
+                        eprintln!("ERROR ({}): {e}", item.display_name);
+                        fail += 1;
+                    }
+                }
+            }
+            println!("\nCompleted: {ok} succeeded, {fail} failed.");
+            if fail == 0 { 0 } else { 1 }
+        }
+        Ok(None) => {
+            eprintln!("No embedded printer bundle found.");
+            1
+        }
+        Err(e) => {
+            eprintln!("Failed to extract embedded bundle: {e}");
+            1
+        }
+    };
+
+    let _ = fs::remove_dir_all(&extract_dir);
+
+    if !silent {
+        print!("\nPress Enter to exit...");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        let _ = io::stdin().read_line(&mut line);
+    }
+
+    exit_code
+}
+
 fn main() {
-    let no_elevate = std::env::args().any(|a| a == "--no-elevate");
+    let args: Vec<String> = std::env::args().collect();
+    let no_elevate = args.iter().any(|a| a == "--no-elevate");
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let silent = args.iter().any(|a| a == "--silent");
+
     if !no_elevate && !is_administrator() {
         match relaunch_as_admin() {
             Ok(()) => return,
@@ -840,6 +1062,11 @@ fn main() {
                 return;
             }
         }
+    }
+
+    if has_embedded_bundle() {
+        let code = run_embedded_installer(dry_run, silent);
+        std::process::exit(code);
     }
 
     unsafe {

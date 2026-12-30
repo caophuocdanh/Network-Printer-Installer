@@ -1,8 +1,12 @@
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -502,8 +506,15 @@ if (-not (Get-Printer -Name $name -ErrorAction SilentlyContinue)) {
         .map_err(|e| format!("Failed to run powershell.exe: {e}"))?;
 
     if !ps.status.success() {
-        let err_msg = String::from_utf8_lossy(&ps.stderr).trim().to_string();
-        return Err(format!("PrintManagement failed: {err_msg}"));
+        let stderr = String::from_utf8_lossy(&ps.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+        let detail = match (stderr.is_empty(), stdout.is_empty()) {
+            (false, false) => format!("{stderr} ({stdout})"),
+            (false, true) => stderr,
+            (true, false) => stdout,
+            (true, true) => format!("exit code {}", ps.status.code().unwrap_or(-1)),
+        };
+        return Err(format!("PrintManagement failed: {detail}"));
     }
 
     log(&format!("Successfully configured printer '{printer_name}'."));
@@ -526,29 +537,31 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Exports a portable installation bundle (`install-printers.ps1`, `install-printers.cmd`, `drivers/`).
-pub fn export_printer_package(
+fn prepare_driver_bundle(
     printers: &[PrinterItem],
-    output_dir: &Path,
-) -> Result<ExportResult, String> {
+    resolved_target: &Path,
+) -> Result<(Vec<(PathBuf, String)>, Vec<ExportedEntry>), String> {
     if printers.is_empty() {
         return Err("Printer list is empty. Add at least one printer before exporting.".to_string());
     }
 
-    fs::create_dir_all(output_dir)
-        .map_err(|e| format!("Failed to create {}: {e}", output_dir.display()))?;
-    let resolved_out = fs::canonicalize(output_dir).unwrap_or_else(|_| output_dir.to_path_buf());
-    let drivers_root = resolved_out.join("drivers");
-    fs::create_dir_all(&drivers_root)
-        .map_err(|e| format!("Failed to create {}: {e}", drivers_root.display()))?;
-
     let mut folder_map: HashMap<PathBuf, String> = HashMap::new();
+    let mut unique_folders: Vec<(PathBuf, String)> = Vec::new();
     let mut counter: usize = 0;
     let mut exported_entries: Vec<ExportedEntry> = Vec::with_capacity(printers.len());
 
     for p in printers {
-        let src_folder = fs::canonicalize(&p.folder_path).unwrap_or_else(|_| p.folder_path.clone());
+        let inf_dir = p.inf_path.parent().unwrap_or(&p.folder_path);
+        let src_folder = fs::canonicalize(inf_dir).unwrap_or_else(|_| inf_dir.to_path_buf());
         let src_inf = fs::canonicalize(&p.inf_path).unwrap_or_else(|_| p.inf_path.clone());
+
+        if resolved_target.starts_with(&src_folder) {
+            return Err(format!(
+                "Output path '{}' cannot be inside source driver folder '{}'.",
+                resolved_target.display(),
+                src_folder.display()
+            ));
+        }
 
         let sub_name = if let Some(existing) = folder_map.get(&src_folder) {
             existing.clone()
@@ -569,9 +582,8 @@ pub fn export_printer_package(
                 })
                 .collect();
             let sub = format!("{counter:02}_{safe_leaf}");
-            let dest_driver_dir = drivers_root.join(&sub);
-            copy_dir_recursive(&src_folder, &dest_driver_dir)?;
             folder_map.insert(src_folder.clone(), sub.clone());
+            unique_folders.push((src_folder.clone(), sub.clone()));
             sub
         };
 
@@ -587,6 +599,32 @@ pub fn export_printer_package(
             driver_name: p.driver_name.clone(),
             inf_relative_path: rel_str,
         });
+    }
+
+    Ok((unique_folders, exported_entries))
+}
+
+/// Exports a portable installation bundle (`install-printers.ps1`, `install-printers.cmd`, `drivers/`).
+pub fn export_printer_package(
+    printers: &[PrinterItem],
+    output_dir: &Path,
+) -> Result<ExportResult, String> {
+    if printers.is_empty() {
+        return Err("Printer list is empty. Add at least one printer before exporting.".to_string());
+    }
+
+    fs::create_dir_all(output_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", output_dir.display()))?;
+    let resolved_out = fs::canonicalize(output_dir).unwrap_or_else(|_| output_dir.to_path_buf());
+    let (unique_folders, exported_entries) = prepare_driver_bundle(printers, &resolved_out)?;
+
+    let drivers_root = resolved_out.join("drivers");
+    fs::create_dir_all(&drivers_root)
+        .map_err(|e| format!("Failed to create {}: {e}", drivers_root.display()))?;
+
+    for (src_folder, sub_name) in &unique_folders {
+        let dest_driver_dir = drivers_root.join(sub_name);
+        copy_dir_recursive(src_folder, &dest_driver_dir)?;
     }
 
     let json_payload = serde_json::to_string_pretty(&exported_entries)
@@ -689,6 +727,372 @@ Write-Host "`nCompleted: $successCount succeeded, $failCount failed." -Foregroun
         drivers_dir: drivers_root,
         printer_count: exported_entries.len(),
     })
+}
+
+const BUNDLE_MAGIC: &[u8; 8] = b"PIBUNDLE";
+
+fn collect_bundle_files(
+    dir: &Path,
+    rel_prefix: &str,
+    out: &mut Vec<(PathBuf, String)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if rel_prefix.is_empty() {
+            name
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if path.is_dir() {
+            collect_bundle_files(&path, &rel, out)?;
+        } else {
+            out.push((path, rel));
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_relative_path(rel: &str) -> Result<PathBuf, String> {
+    let mut clean = PathBuf::new();
+    for part in rel.replace('\\', "/").split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err(format!("Unsafe relative path in bundle: {rel}"));
+        }
+        let p = Path::new(part);
+        for comp in p.components() {
+            match comp {
+                Component::Normal(s) => clean.push(s),
+                _ => return Err(format!("Invalid path component in bundle: {rel}")),
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("Empty relative path in bundle.".to_string());
+    }
+    Ok(clean)
+}
+
+/// Builds a standalone self-extracting, self-installing `.exe` using `stub_exe` as the base binary.
+pub fn build_standalone_exe_from_stub(
+    printers: &[PrinterItem],
+    stub_exe: &Path,
+    output_exe: &Path,
+) -> Result<usize, String> {
+    if printers.is_empty() {
+        return Err("Printer list is empty. Add at least one printer before exporting.".to_string());
+    }
+    if let Some(parent) = output_exe.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        }
+    }
+    let resolved_parent = output_exe
+        .parent()
+        .and_then(|p| {
+            if p.as_os_str().is_empty() {
+                None
+            } else {
+                fs::canonicalize(p).ok()
+            }
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+    let resolved_target = resolved_parent.join(
+        output_exe
+            .file_name()
+            .ok_or_else(|| "Invalid output executable path.".to_string())?,
+    );
+
+    let (unique_folders, exported_entries) = prepare_driver_bundle(printers, &resolved_target)?;
+    let manifest_bytes = serde_json::to_vec(&exported_entries)
+        .map_err(|e| format!("Failed to serialize bundle manifest: {e}"))?;
+
+    let mut files_to_pack: Vec<(PathBuf, String)> = Vec::new();
+    for (src_folder, sub_name) in &unique_folders {
+        let prefix = format!("drivers/{sub_name}");
+        collect_bundle_files(src_folder, &prefix, &mut files_to_pack)?;
+    }
+    files_to_pack.sort_by(|a, b| a.1.cmp(&b.1));
+
+    // Copy stub executable first, stripping any existing embedded bundle if the stub itself had one.
+    let stub_file = fs::File::open(stub_exe)
+        .map_err(|e| format!("Failed to open stub executable {}: {e}", stub_exe.display()))?;
+    let stub_total_len = stub_file
+        .metadata()
+        .map_err(|e| format!("Failed to stat stub executable: {e}"))?
+        .len();
+    let base_exe_len = match read_bundle_footer_from_file(&stub_file, stub_total_len)? {
+        Some(payload_len) => stub_total_len - 16 - payload_len,
+        None => stub_total_len,
+    };
+
+    let tmp_out = output_exe.with_extension("exe.tmp");
+    {
+        let out_file = fs::File::create(&tmp_out)
+            .map_err(|e| format!("Failed to create {}: {e}", tmp_out.display()))?;
+        let mut writer = BufWriter::new(out_file);
+        let mut reader = BufReader::new(stub_file);
+        std::io::copy(&mut reader.by_ref().take(base_exe_len), &mut writer)
+            .map_err(|e| format!("Failed to copy stub executable: {e}"))?;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        let manifest_len = u32::try_from(manifest_bytes.len())
+            .map_err(|_| "Manifest is too large.".to_string())?;
+        encoder
+            .write_all(&manifest_len.to_le_bytes())
+            .map_err(|e| format!("Failed to write manifest header: {e}"))?;
+        encoder
+            .write_all(&manifest_bytes)
+            .map_err(|e| format!("Failed to write manifest: {e}"))?;
+
+        let file_count = u32::try_from(files_to_pack.len())
+            .map_err(|_| "Too many driver files in bundle.".to_string())?;
+        encoder
+            .write_all(&file_count.to_le_bytes())
+            .map_err(|e| format!("Failed to write file count: {e}"))?;
+
+        for (src_path, rel_path) in &files_to_pack {
+            let rel_bytes = rel_path.as_bytes();
+            let rel_len = u32::try_from(rel_bytes.len())
+                .map_err(|_| format!("Path too long: {rel_path}"))?;
+            let mut src_file = fs::File::open(src_path)
+                .map_err(|e| format!("Failed to open {}: {e}", src_path.display()))?;
+            let file_len = src_file
+                .metadata()
+                .map_err(|e| format!("Failed to stat {}: {e}", src_path.display()))?
+                .len();
+
+            encoder
+                .write_all(&rel_len.to_le_bytes())
+                .map_err(|e| format!("Failed to write path length: {e}"))?;
+            encoder
+                .write_all(rel_bytes)
+                .map_err(|e| format!("Failed to write path: {e}"))?;
+            encoder
+                .write_all(&file_len.to_le_bytes())
+                .map_err(|e| format!("Failed to write file length: {e}"))?;
+            std::io::copy(&mut src_file, &mut encoder)
+                .map_err(|e| format!("Failed to compress {}: {e}", src_path.display()))?;
+        }
+
+        let compressed = encoder
+            .finish()
+            .map_err(|e| format!("Failed to finalize compression: {e}"))?;
+        let payload_len = compressed.len() as u64;
+        writer
+            .write_all(&compressed)
+            .map_err(|e| format!("Failed to write compressed payload: {e}"))?;
+        writer
+            .write_all(&payload_len.to_le_bytes())
+            .map_err(|e| format!("Failed to write payload length: {e}"))?;
+        writer
+            .write_all(BUNDLE_MAGIC)
+            .map_err(|e| format!("Failed to write bundle magic: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to flush {}: {e}", tmp_out.display()))?;
+    }
+
+    if output_exe.exists() {
+        let _ = fs::remove_file(output_exe);
+    }
+    fs::rename(&tmp_out, output_exe).map_err(|e| {
+        let _ = fs::remove_file(&tmp_out);
+        format!("Failed to finalize {}: {e}", output_exe.display())
+    })?;
+
+    Ok(exported_entries.len())
+}
+
+/// Builds a suggested `.exe` filename from the queued printer display names.
+pub fn suggest_exe_filename(printers: &[PrinterItem]) -> String {
+    let Some(first) = printers.first() else {
+        return "install-printers.exe".to_string();
+    };
+    let sanitized: String = first
+        .display_name
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control()
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let base = sanitized.trim_matches(|c: char| c == ' ' || c == '.');
+    let stem = if base.is_empty() {
+        "install-printers"
+    } else {
+        base
+    };
+    if printers.len() > 1 {
+        format!("{stem}_+{}.exe", printers.len() - 1)
+    } else {
+        format!("{stem}.exe")
+    }
+}
+
+/// Builds a standalone `.exe` using the currently running executable as the stub.
+pub fn build_standalone_exe(printers: &[PrinterItem], output_exe: &Path) -> Result<usize, String> {
+    let stub = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+    build_standalone_exe_from_stub(printers, &stub, output_exe)
+}
+
+fn read_bundle_footer_from_file(mut file: &fs::File, total_len: u64) -> Result<Option<u64>, String> {
+    if total_len < 16 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::End(-16))
+        .map_err(|e| format!("Failed to seek executable footer: {e}"))?;
+    let mut footer = [0u8; 16];
+    file.read_exact(&mut footer)
+        .map_err(|e| format!("Failed to read executable footer: {e}"))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Failed to rewind executable: {e}"))?;
+
+    if &footer[8..16] != BUNDLE_MAGIC {
+        return Ok(None);
+    }
+    let payload_len = u64::from_le_bytes(footer[0..8].try_into().unwrap());
+    if payload_len == 0 || payload_len > total_len - 16 {
+        return Err("Corrupted embedded bundle footer length.".to_string());
+    }
+    Ok(Some(payload_len))
+}
+
+pub fn has_embedded_bundle_in(exe_path: &Path) -> bool {
+    let Ok(file) = fs::File::open(exe_path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    matches!(read_bundle_footer_from_file(&file, meta.len()), Ok(Some(_)))
+}
+
+pub fn has_embedded_bundle() -> bool {
+    std::env::current_exe()
+        .map(|p| has_embedded_bundle_in(&p))
+        .unwrap_or(false)
+}
+
+fn read_u32_le<R: Read>(r: &mut R) -> Result<u32, String> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf)
+        .map_err(|e| format!("Failed to read bundle u32: {e}"))?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_u64_le<R: Read>(r: &mut R) -> Result<u64, String> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf)
+        .map_err(|e| format!("Failed to read bundle u64: {e}"))?;
+    Ok(u64::from_le_bytes(buf))
+}
+
+pub fn extract_embedded_bundle_from_exe(
+    exe_path: &Path,
+    extract_dir: &Path,
+) -> Result<Option<Vec<PrinterItem>>, String> {
+    let mut file = fs::File::open(exe_path)
+        .map_err(|e| format!("Failed to open {}: {e}", exe_path.display()))?;
+    let total_len = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat {}: {e}", exe_path.display()))?
+        .len();
+    let Some(payload_len) = read_bundle_footer_from_file(&file, total_len)? else {
+        return Ok(None);
+    };
+
+    let payload_offset = total_len - 16 - payload_len;
+    file.seek(SeekFrom::Start(payload_offset))
+        .map_err(|e| format!("Failed to seek bundle payload: {e}"))?;
+
+    let mut decoder = GzDecoder::new(BufReader::new(file.take(payload_len)));
+    let manifest_len = read_u32_le(&mut decoder)? as usize;
+    if manifest_len == 0 || manifest_len > 64 * 1024 * 1024 {
+        return Err("Invalid embedded bundle manifest size.".to_string());
+    }
+    let mut manifest_buf = vec![0u8; manifest_len];
+    decoder
+        .read_exact(&mut manifest_buf)
+        .map_err(|e| format!("Failed to read bundle manifest: {e}"))?;
+    let entries: Vec<ExportedEntry> = serde_json::from_slice(&manifest_buf)
+        .map_err(|e| format!("Failed to parse bundle manifest: {e}"))?;
+
+    fs::create_dir_all(extract_dir)
+        .map_err(|e| format!("Failed to create temp extract dir {}: {e}", extract_dir.display()))?;
+
+    let file_count = read_u32_le(&mut decoder)?;
+    for _ in 0..file_count {
+        let rel_len = read_u32_le(&mut decoder)? as usize;
+        if rel_len == 0 || rel_len > 32 * 1024 {
+            return Err("Invalid file path length in bundle.".to_string());
+        }
+        let mut rel_buf = vec![0u8; rel_len];
+        decoder
+            .read_exact(&mut rel_buf)
+            .map_err(|e| format!("Failed to read bundled file path: {e}"))?;
+        let rel_str = String::from_utf8(rel_buf)
+            .map_err(|_| "Invalid UTF-8 path in bundle.".to_string())?;
+        let rel_clean = sanitize_relative_path(&rel_str)?;
+        let file_len = read_u64_le(&mut decoder)?;
+
+        let dst_path = extract_dir.join(&rel_clean);
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        }
+        let out_file = fs::File::create(&dst_path)
+            .map_err(|e| format!("Failed to create {}: {e}", dst_path.display()))?;
+        let mut writer = BufWriter::new(out_file);
+        let copied = std::io::copy(&mut decoder.by_ref().take(file_len), &mut writer)
+            .map_err(|e| format!("Failed to extract {}: {e}", dst_path.display()))?;
+        if copied != file_len {
+            return Err(format!("Truncated file in bundle: {rel_str}"));
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to flush {}: {e}", dst_path.display()))?;
+    }
+
+    let mut items = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let rel_inf = sanitize_relative_path(&entry.inf_relative_path)?;
+        let inf_path = extract_dir.join(&rel_inf);
+        let inf_file_name = inf_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("driver.inf")
+            .to_string();
+        items.push(PrinterItem {
+            ip: entry.ip,
+            display_name: entry.display_name,
+            driver_name: entry.driver_name,
+            driver_version: String::new(),
+            inf_path,
+            inf_file_name,
+            folder_path: extract_dir.join("drivers"),
+        });
+    }
+
+    Ok(Some(items))
+}
+
+pub fn extract_embedded_bundle(extract_dir: &Path) -> Result<Option<Vec<PrinterItem>>, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+    extract_embedded_bundle_from_exe(&exe, extract_dir)
 }
 
 #[cfg(test)]
@@ -829,5 +1233,149 @@ mod tests {
         assert_eq!(loaded, cfg);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_export_rejects_output_inside_source() {
+        let root = make_temp_dir("export_inside");
+        let drv = root.join("HP_Driver");
+        fs::create_dir_all(&drv).unwrap();
+        let inf = drv.join("hp.inf");
+        fs::write(&inf, "[Version]\nSignature=\"$Windows NT$\"\n").unwrap();
+
+        let item = PrinterItem {
+            ip: "192.168.1.50".to_string(),
+            display_name: "HP Office".to_string(),
+            driver_name: "HP Universal".to_string(),
+            driver_version: "1.0".to_string(),
+            inf_path: inf,
+            inf_file_name: "hp.inf".to_string(),
+            folder_path: drv.clone(),
+        };
+
+        let nested_out = drv.join("SubExport");
+        let err = export_printer_package(&[item], &nested_out).unwrap_err();
+        assert!(err.contains("cannot be inside source driver folder"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_standalone_exe_bundle_roundtrip() {
+        let root = make_temp_dir("exe_bundle");
+        let drv = root.join("Brother_Driver");
+        let sub = drv.join("amd64");
+        fs::create_dir_all(&sub).unwrap();
+
+        let inf = drv.join("brother.inf");
+        fs::write(&inf, "[Version]\nSignature=\"$Windows NT$\"\n").unwrap();
+        let dll = sub.join("brother.dll");
+        fs::write(&dll, b"DUMMY_DLL_DATA").unwrap();
+
+        let stub = root.join("stub.exe");
+        fs::write(&stub, b"MZ_FAKE_STUB_BINARY_CONTENT").unwrap();
+        assert!(!has_embedded_bundle_in(&stub));
+
+        let item = PrinterItem {
+            ip: "192.168.1.60".to_string(),
+            display_name: "Brother Reception".to_string(),
+            driver_name: "Brother HL-L2375DW".to_string(),
+            driver_version: "2.0".to_string(),
+            inf_path: inf,
+            inf_file_name: "brother.inf".to_string(),
+            folder_path: drv,
+        };
+
+        let out_exe = root.join("install-printers.exe");
+        let count = build_standalone_exe_from_stub(&[item], &stub, &out_exe).unwrap();
+        assert_eq!(count, 1);
+        assert!(has_embedded_bundle_in(&out_exe));
+
+        let extract_dir = root.join("extracted");
+        let extracted = extract_embedded_bundle_from_exe(&out_exe, &extract_dir)
+            .unwrap()
+            .expect("bundle should be present");
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].ip, "192.168.1.60");
+        assert_eq!(extracted[0].display_name, "Brother Reception");
+        assert_eq!(extracted[0].driver_name, "Brother HL-L2375DW");
+        assert!(extracted[0].inf_path.is_file());
+        assert_eq!(
+            fs::read(extract_dir.join("drivers/01_Brother_Driver/amd64/brother.dll")).unwrap(),
+            b"DUMMY_DLL_DATA"
+        );
+
+        let mut logs = Vec::new();
+        install_single_printer(&extracted[0], &mut |m| logs.push(m.to_string()), true).unwrap();
+        assert!(logs.iter().any(|l| l.contains("Add-PrinterPort -Name \"IP_192.168.1.60\"")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_bundle_only_packs_inf_parent_folder() {
+        let root = make_temp_dir("inf_parent_only");
+        let drivers_root = root.join("AllDrivers");
+        let selected_drv = drivers_root.join("Canon_2900");
+        let unrelated_drv = drivers_root.join("Unrelated_Huge_Brand");
+        fs::create_dir_all(&selected_drv).unwrap();
+        fs::create_dir_all(&unrelated_drv).unwrap();
+
+        let inf = selected_drv.join("canon.inf");
+        fs::write(&inf, "[Version]\nSignature=\"$Windows NT$\"\n").unwrap();
+        let unrelated_file = unrelated_drv.join("huge_setup.bin");
+        fs::write(&unrelated_file, vec![0xAAu8; 4096]).unwrap();
+
+        let stub = root.join("stub.exe");
+        fs::write(&stub, b"MZ_STUB").unwrap();
+
+        // Simulate user browsing top-level AllDrivers folder while picking Canon_2900/canon.inf
+        let item = PrinterItem {
+            ip: "192.168.1.70".to_string(),
+            display_name: "Canon Office".to_string(),
+            driver_name: "Canon LBP2900".to_string(),
+            driver_version: "1.0".to_string(),
+            inf_path: inf,
+            inf_file_name: "canon.inf".to_string(),
+            folder_path: drivers_root,
+        };
+
+        let out_exe = root.join("Canon Office.exe");
+        build_standalone_exe_from_stub(&[item], &stub, &out_exe).unwrap();
+
+        let extract_dir = root.join("extracted");
+        let extracted = extract_embedded_bundle_from_exe(&out_exe, &extract_dir)
+            .unwrap()
+            .unwrap();
+        assert!(extracted[0].inf_path.is_file());
+        assert!(!extract_dir.join("drivers/01_AllDrivers").exists());
+        assert!(extract_dir.join("drivers/01_Canon_2900/canon.inf").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_suggest_exe_filename() {
+        assert_eq!(suggest_exe_filename(&[]), "install-printers.exe");
+
+        let mk = |name: &str| PrinterItem {
+            ip: "192.168.1.10".to_string(),
+            display_name: name.to_string(),
+            driver_name: "Drv".to_string(),
+            driver_version: "1.0".to_string(),
+            inf_path: PathBuf::from("drv.inf"),
+            inf_file_name: "drv.inf".to_string(),
+            folder_path: PathBuf::from("."),
+        };
+
+        assert_eq!(
+            suggest_exe_filename(&[mk("HP LaserJet: Room 2/A")]),
+            "HP LaserJet_ Room 2_A.exe"
+        );
+        assert_eq!(
+            suggest_exe_filename(&[mk("Canon Office"), mk("Brother Lobby"), mk("HP HR")]),
+            "Canon Office_+2.exe"
+        );
+        assert_eq!(suggest_exe_filename(&[mk("...")]), "install-printers.exe");
     }
 }
